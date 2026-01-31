@@ -1,10 +1,8 @@
+# main.py
 from fastapi import FastAPI, UploadFile, File
 from typing import List, Dict
-import time
-import tempfile
-import shutil
+import time, tempfile, shutil, asyncio
 
-# --- Pipeline imports ---
 from asr.transcriber import transcribe_audio
 from extraction.facts import extract_facts
 from extraction.normalize import normalize_facts
@@ -14,10 +12,17 @@ from friction.score import compute_friction
 from actions.suggest import suggest_actions
 from summary.summary import generate_summary
 from analytics.analytics_snapshot import build_analytics_snapshot
+from analytics.context_diff import build_customer_snapshot, context_diff
 
 app = FastAPI(title="ML Conversation Intelligence Service")
 
+# ---------------- GLOBAL STORES ----------------
+CONVERSATIONS: List[Dict] = []
+LATEST_ANALYTICS_SNAPSHOT: Dict = {}
+ANALYTICS_LAST_UPDATED: float | None = None
+CUSTOMER_SNAPSHOTS: Dict[str, Dict] = {}
 
+# ---------------- PIPELINE ----------------
 def run_pipeline(
     conv_id: str,
     customer_id: str,
@@ -26,39 +31,21 @@ def run_pipeline(
     past_interactions: int = 0,
     unresolved_issues: int = 0,
 ):
-    start_time = time.time()
+    start = time.time()
 
-    # -------- Facts --------
-    raw_facts = extract_facts(segments)
-    facts = normalize_facts(raw_facts)
-
-    # -------- Intent --------
+    facts = normalize_facts(extract_facts(segments))
     intent = classify_intent(segments)
-
-    # -------- Sentiment --------
     sentiment = analyze_sentiment(segments)
 
-    # -------- Friction --------
     friction = compute_friction(
-        sentiment_score=sentiment["score"],
-        past_interactions=past_interactions,
-        unresolved_issues=unresolved_issues
+        sentiment["score"],
+        past_interactions,
+        unresolved_issues
     )
 
-    # -------- Actions --------
     actions = suggest_actions(intent, friction, facts)
-
-    # -------- Summary --------
     summary = generate_summary(segments, intent, friction)
 
-    # -------- Analytics --------
-    analytics = build_analytics_snapshot(
-        intent=intent,
-        friction=friction,
-        actions=actions
-    )
-
-    # -------- Transcript quality --------
     transcript_quality = transcript_meta or {
         "overall_confidence": round(
             sum(s.get("confidence", 0.7) for s in segments) / max(len(segments), 1),
@@ -67,86 +54,72 @@ def run_pipeline(
         "notes": "Text-based input"
     }
 
-    return {
+    # -------- CONTEXT DIFF --------
+    current_snapshot = build_customer_snapshot(facts, intent, friction)
+    previous_snapshot = CUSTOMER_SNAPSHOTS.get(customer_id)
+
+    diff = (
+        context_diff(previous_snapshot, current_snapshot)
+        if previous_snapshot else None
+    )
+
+    CUSTOMER_SNAPSHOTS[customer_id] = current_snapshot
+
+    result = {
         "conv_id": conv_id,
         "customer_id": customer_id,
-
         "transcript_quality": transcript_quality,
-
         "facts": facts,
         "intent": intent,
         "friction": friction,
         "summary": summary,
         "suggested_actions": actions,
-
-        "analytics_snapshot": analytics,
-
+        "context_diff": diff,
         "ml_metadata": {
             "model_version": "ml_v1.0",
-            "analysis_time_ms": int((time.time() - start_time) * 1000),
+            "analysis_time_ms": int((time.time() - start) * 1000),
             "confidence_policy": "asr × extraction × reinforcement"
         }
     }
 
+    CONVERSATIONS.append(result)
+    return result
 
+# ---------------- ANALYTICS LOOP ----------------
+async def analytics_loop():
+    global LATEST_ANALYTICS_SNAPSHOT, ANALYTICS_LAST_UPDATED
+    while True:
+        await asyncio.sleep(300)
+        LATEST_ANALYTICS_SNAPSHOT = build_analytics_snapshot(CONVERSATIONS)
+        ANALYTICS_LAST_UPDATED = int(time.time())
+
+@app.on_event("startup")
+async def startup():
+    asyncio.create_task(analytics_loop())
+
+# ---------------- ENDPOINTS ----------------
 @app.post("/analyze-text")
 def analyze_text(payload: Dict):
-    """
-    Expected payload:
-    {
-      "conv_id": "c_1001",
-      "customer_id": "u_78",
-      "messages": [
-        {"speaker": "customer", "text": "I want a refund", "confidence": 0.9}
-      ]
-    }
-    """
-
     segments = [
         {
             "segment_id": f"seg_{i}",
-            "speaker": msg.get("speaker", "customer"),
-            "text": msg["text"],
-            "confidence": msg.get("confidence", 0.85)
+            "speaker": m.get("speaker", "customer"),
+            "text": m["text"],
+            "confidence": m.get("confidence", 0.85)
         }
-        for i, msg in enumerate(payload["messages"])
+        for i, m in enumerate(payload["messages"])
     ]
-
-    return run_pipeline(
-        conv_id=payload["conv_id"],
-        customer_id=payload["customer_id"],
-        segments=segments
-    )
-
+    return run_pipeline(payload["conv_id"], payload["customer_id"], segments)
 
 @app.post("/analyze-email")
 def analyze_email(payload: Dict):
-    """
-    Expected payload:
-    {
-      "conv_id": "c_email_01",
-      "customer_id": "u_78",
-      "subject": "Refund request",
-      "body": "I want a refund for order 1234"
-    }
-    """
-
-    segments = [
-        {
-            "segment_id": "seg_email",
-            "speaker": "customer",
-            "text": f"{payload.get('subject', '')}. {payload['body']}",
-            "confidence": 0.9
-        }
-    ]
-
-    return run_pipeline(
-        conv_id=payload["conv_id"],
-        customer_id=payload["customer_id"],
-        segments=segments
-    )
-
-
+    segments = [{
+        "segment_id": "seg_email",
+        "speaker": "customer",
+        "text": f"{payload.get('subject', '')}. {payload['body']}",
+        "confidence": 0.9
+    }]
+    return run_pipeline(payload["conv_id"], payload["customer_id"], segments)
 
 @app.post("/analyze-audio")
 def analyze_audio(
@@ -154,19 +127,25 @@ def analyze_audio(
     customer_id: str,
     file: UploadFile = File(...)
 ):
-    # Save audio temporarily (Whisper needs a file path)
     with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as tmp:
         shutil.copyfileobj(file.file, tmp)
-        audio_path = tmp.name
+        path = tmp.name
 
-    transcript = transcribe_audio(audio_path)
+    transcript = transcribe_audio(path)
 
     return run_pipeline(
-        conv_id=conv_id,
-        customer_id=customer_id,
-        segments=transcript["segments"],
-        transcript_meta={
+        conv_id,
+        customer_id,
+        transcript["segments"],
+        {
             "overall_confidence": transcript["overall_confidence"],
             "notes": "Generated from ASR + diarization"
         }
     )
+
+@app.get("/analytics")
+def get_analytics():
+    return {
+        "analytics_snapshot": LATEST_ANALYTICS_SNAPSHOT,
+        "last_updated": ANALYTICS_LAST_UPDATED
+    }

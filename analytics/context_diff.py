@@ -1,20 +1,30 @@
-def context_diff(old_ctx, new_ctx):
-    added = {}
-    removed = {}
-    modified = {}
+# context/context_diff.py
+from typing import Dict, Any
 
-    for k in new_ctx:
-        if k not in old_ctx:
-            added[k] = new_ctx[k]
-        elif old_ctx[k] != new_ctx[k]:
-            modified[k] = {"from": old_ctx[k], "to": new_ctx[k]}
 
-    for k in old_ctx:
-        if k not in new_ctx:
-            removed[k] = old_ctx[k]
+def build_customer_snapshot(facts, intent, friction) -> Dict[str, Any]:
+    return {
+        "facts": {f["key"]: f["value"] for f in facts},
+        "intent": intent.get("intent"),
+        "friction_level": friction.get("level"),
+    }
+
+
+def context_diff(previous: Dict[str, Any], current: Dict[str, Any]) -> Dict[str, Any]:
+    added, modified, deleted = {}, {}, {}
+
+    for k, v in current.items():
+        if k not in previous:
+            added[k] = v
+        elif previous[k] != v:
+            modified[k] = {"from": previous[k], "to": v}
+
+    for k in previous:
+        if k not in current:
+            deleted[k] = previous[k]
 
     return {
         "added": added,
-        "removed": removed,
-        "modified": modified
+        "modified": modified,
+        "deleted": deleted
     }

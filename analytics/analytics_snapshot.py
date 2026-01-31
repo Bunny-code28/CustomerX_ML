@@ -1,65 +1,42 @@
+# analytics/analytics_snapshot.py
 from collections import Counter
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 
-def build_analytics_snapshot(
-    intent: Dict,
-    facts: List[Dict],
-    actions: List[Dict],          
-    friction: Optional[Dict] = None,
-    history: Optional[List[Dict]] = None
-) -> Dict:
+def build_analytics_snapshot(conversations: List[Dict]) -> Dict:
     """
-    Generates analytics snapshot for backend dashboards:
-    - Top trending issues
-    - Most unresolved issues
-    - Most suggested actions
+    Build analytics from all processed conversations
     """
 
-    history = history or []
-
-   
     issue_counter = Counter()
-
-    for h in history:
-        if isinstance(h.get("intent"), dict):
-            issue_counter[h["intent"].get("intent")] += 1
-
-    if intent and "intent" in intent:
-        issue_counter[intent["intent"]] += 1
-
-    
     unresolved_counter = Counter()
+    action_counter = Counter()
 
-    for h in history:
-        if h.get("friction", {}).get("level") == "high":
-            unresolved_counter[h["intent"].get("intent")] += 1
+    for c in conversations:
+        # intents
+        intent = c.get("intent", {}).get("intent")
+        if intent:
+            issue_counter[intent] += 1
 
-    if friction and friction.get("level") == "high":
-        unresolved_counter[intent.get("intent")] += 1
+        # unresolved (high friction)
+        if c.get("friction", {}).get("level") == "high":
+            unresolved_counter[intent] += 1
 
-   
-    action_counter = Counter(
-        a.get("action_type")
-        for a in actions
-        if isinstance(a, dict)
-    )
+        # actions
+        for a in c.get("suggested_actions", []):
+            action_counter[a.get("action_type")] += 1
 
-    
     return {
         "top_trending_issues": [
             {"issue": k, "count": v}
             for k, v in issue_counter.most_common(5)
-            if k
         ],
         "most_unresolved_issues": [
             {"issue": k, "count": v}
             for k, v in unresolved_counter.most_common(5)
-            if k
         ],
         "most_suggested_actions": [
             {"action": k, "count": v}
             for k, v in action_counter.most_common(5)
-            if k
         ],
     }
